@@ -707,6 +707,124 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    def test_parse_resolution_accepts_supported_syntaxes(self):
+        plugin, _ = _make_plugin()
+        cases = (
+            ("1152 864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("1152x864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("1152X864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("1152*864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("-s 1152x864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("--size 1152x864 蓝发少女", (1152, 864), "蓝发少女"),
+            ("1024 1024", (1024, 1024), ""),
+        )
+        for raw, expected_resolution, expected_prompt in cases:
+            with self.subTest(raw=raw):
+                resolution, remaining, error = plugin._parse_resolution(raw)
+                self.assertEqual(resolution, expected_resolution)
+                self.assertEqual(remaining, expected_prompt)
+                self.assertEqual(error, "")
+
+    def test_parse_resolution_does_not_swallow_plain_prompts(self):
+        plugin, _ = _make_plugin()
+        for raw in ("蓝发少女", "2girls, blue hair", "1152 蓝发少女", "2 3 girls", "1girl in 2024"):
+            with self.subTest(raw=raw):
+                resolution, remaining, error = plugin._parse_resolution(raw)
+                self.assertIsNone(resolution)
+                self.assertEqual(remaining, raw)
+                self.assertEqual(error, "")
+
+    def test_parse_resolution_rejects_invalid_sizes(self):
+        plugin, _ = _make_plugin()
+        cases = (
+            "1150 864 蓝发少女",
+            "1152 865 蓝发少女",
+            "256 512 蓝发少女",
+            "1152 4096 蓝发少女",
+            "2048 512 蓝发少女",
+            "-s 蓝发少女",
+            "-s 1152 蓝发少女",
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                resolution, _, error = plugin._parse_resolution(raw)
+                self.assertIsNone(resolution)
+                self.assertTrue(error)
+
+    def test_parse_resolution_rejected_when_custom_resolution_disabled(self):
+        plugin, _ = _make_plugin(custom_resolution_enabled=False)
+
+        resolution, remaining, error = plugin._parse_resolution("1152 864 蓝发少女")
+
+        self.assertIsNone(resolution)
+        self.assertEqual(remaining, "蓝发少女")
+        self.assertIn("已关闭自定义分辨率", error)
+
+    def test_build_node_info_list_writes_resolution_nodes(self):
+        plugin, _ = _make_plugin(negative_prompt="bad anatomy", duck_password="duck-secret")
+
+        self.assertEqual(
+            plugin._build_node_info_list("1girl, blue hair", (1152, 864)),
+            [
+                {"nodeId": "11", "fieldName": "text", "fieldValue": "1girl, blue hair"},
+                {"nodeId": "12", "fieldName": "text", "fieldValue": "bad anatomy"},
+                {"nodeId": "97", "fieldName": "value", "fieldValue": 1152},
+                {"nodeId": "98", "fieldName": "value", "fieldValue": 864},
+                {"nodeId": "100", "fieldName": "password", "fieldValue": "duck-secret"},
+            ],
+        )
+        self.assertEqual(
+            plugin._build_node_info_list("1girl, blue hair"),
+            [
+                {"nodeId": "11", "fieldName": "text", "fieldValue": "1girl, blue hair"},
+                {"nodeId": "12", "fieldName": "text", "fieldValue": "bad anatomy"},
+                {"nodeId": "100", "fieldName": "password", "fieldValue": "duck-secret"},
+            ],
+        )
+
+    async def test_draw_with_resolution_strips_size_before_enhancement(self):
+        plugin, _ = _make_plugin()
+        plugin._enhance_prompt = AsyncMock(
+            return_value=("1girl, blue_hair", plugin_module.PROMPT_ENHANCEMENT_SUCCESS)
+        )
+        plugin._submit_task = AsyncMock(return_value={"taskId": "task-res"})
+        plugin._background_polling = AsyncMock()
+        event = _PersistentStopEvent("/画图 1152x864 蓝发少女")
+        generator = plugin.draw(event)
+
+        progress = await anext(generator)
+        self.assertIn("正在润色提示词", progress.text)
+        submitted = await anext(generator)
+
+        self.assertIn("任务已提交：task-res", submitted.text)
+        self.assertIn("分辨率：1152x864", submitted.text)
+        self.assertEqual(plugin._enhance_prompt.await_args.args[1], "蓝发少女")
+        self.assertEqual(plugin._submit_task.await_args.args[2], (1152, 864))
+        stored = json.loads(plugin._kv["duck_task_task-res"])
+        self.assertEqual(stored["width"], 1152)
+        self.assertEqual(stored["height"], 864)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(generator)
+        await asyncio.gather(*list(plugin._tasks), return_exceptions=True)
+
+    async def test_draw_rejects_invalid_resolution_without_submitting(self):
+        plugin, _ = _make_plugin()
+        plugin._enhance_prompt = AsyncMock()
+        plugin._submit_task = AsyncMock()
+        event = _PersistentStopEvent("/画图 1150 864 蓝发少女")
+        generator = plugin.draw(event)
+
+        rejection = await anext(generator)
+
+        self.assertIn("必须是 16 的整数倍", rejection.text)
+        plugin._enhance_prompt.assert_not_awaited()
+        plugin._submit_task.assert_not_awaited()
+        self.assertFalse(plugin._kv)
+        self.assertFalse(plugin._tasks)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(generator)
+        self.assertTrue(event.is_stopped())
+
     async def test_config_and_version_contract(self):
         default_plugin, _ = _make_plugin()
         clamped_plugin, _ = _make_plugin(prompt_timeout_seconds=1)
@@ -719,8 +837,16 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["prompt_timeout_seconds"]["default"], 120)
         for key in plugin_module.LEGACY_WORKFLOW_CONFIG_KEYS:
             self.assertNotIn(key, schema)
-        self.assertIn("version: v1.2.2", metadata)
-        self.assertIn('    "v1.2.2",', source)
+        self.assertEqual(schema["custom_resolution_enabled"]["default"], True)
+        self.assertEqual(schema["resolution_step"]["default"], 16)
+        self.assertEqual(schema["resolution_min_side"]["default"], 512)
+        self.assertEqual(schema["resolution_max_side"]["default"], 2048)
+        self.assertEqual(default_plugin.custom_resolution_enabled, True)
+        self.assertEqual(default_plugin.resolution_step, 16)
+        self.assertEqual(default_plugin.resolution_min_side, 512)
+        self.assertEqual(default_plugin.resolution_max_side, 2048)
+        self.assertIn("version: v1.3.0", metadata)
+        self.assertIn('    "v1.3.0",', source)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,17 @@ VALID_ARTIST_MODES = {"none", "fixed", "random"}
 POSITIVE_PROMPT_NODE_ID = "11"
 NEGATIVE_PROMPT_NODE_ID = "12"
 DUCK_PASSWORD_NODE_ID = "100"
+WIDTH_NODE_ID = "97"
+HEIGHT_NODE_ID = "98"
 PROMPT_FIELD_NAME = "text"
+RESOLUTION_FIELD_NAME = "value"
+DEFAULT_RESOLUTION_STEP = 16
+DEFAULT_RESOLUTION_MIN_SIDE = 512
+DEFAULT_RESOLUTION_MAX_SIDE = 2048
+MAX_RESOLUTION_ASPECT_RATIO = 3.0
+RESOLUTION_SIZE_PATTERN = re.compile(r"(\d{2,5})\s*[xX*×]\s*(\d{2,5})")
+RESOLUTION_DIGITS_PATTERN = re.compile(r"\d{2,5}")
+RESOLUTION_FLAG_NAMES = {"-s", "--size"}
 LEGACY_WORKFLOW_CONFIG_KEYS = (
     "prompt_delivery_mode",
     "prompt_node_id",
@@ -151,7 +161,7 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     "astrbot_plugin_draw_with_duck",
     "Luochang",
     "按 SKILL.md 规则增强并翻译提示词，调用 RunningHub 生成鸭子图并用 SS_tools 解码后返回图片",
-    "v1.2.2",
+    "v1.3.0",
 )
 class DrawWithDuckPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -176,13 +186,35 @@ class DrawWithDuckPlugin(Star):
 
         self.negative_prompt = str(config.get("negative_prompt", "") or "").strip()
         self.duck_password = str(config.get("duck_password", "") or "")
+
+        self.custom_resolution_enabled = _as_bool(
+            config.get("custom_resolution_enabled", True), True
+        )
+        self.resolution_step = max(
+            1, int(config.get("resolution_step", DEFAULT_RESOLUTION_STEP) or DEFAULT_RESOLUTION_STEP)
+        )
+        self.resolution_min_side = max(
+            64,
+            int(
+                config.get("resolution_min_side", DEFAULT_RESOLUTION_MIN_SIDE)
+                or DEFAULT_RESOLUTION_MIN_SIDE
+            ),
+        )
+        self.resolution_max_side = max(
+            self.resolution_min_side,
+            int(
+                config.get("resolution_max_side", DEFAULT_RESOLUTION_MAX_SIDE)
+                or DEFAULT_RESOLUTION_MAX_SIDE
+            ),
+        )
+
         ignored_workflow_keys = [
             key for key in LEGACY_WORKFLOW_CONFIG_KEYS if config.get(key, None) is not None
         ]
         if ignored_workflow_keys:
             logger.warning(
                 "legacy workflow routing settings are ignored; using fixed nodes "
-                f"11.text/12.text/100.password: {', '.join(ignored_workflow_keys)}"
+                f"11.text/12.text/97.value/98.value/100.password: {', '.join(ignored_workflow_keys)}"
             )
 
         self.enhance_prompt = _as_bool(config.get("enhance_prompt", True), True)
@@ -245,14 +277,17 @@ class DrawWithDuckPlugin(Star):
     @filter.command("画图", alias={"drawduck", "duckdraw"}, priority=1)
     async def draw(self, event: AstrMessageEvent):
         try:
-            raw_prompt = self._clean_raw_prompt(
-                self._extract_command_arg(event.message_str)
-            )
+            (
+                resolution,
+                prompt_without_resolution,
+                resolution_error,
+            ) = self._parse_resolution(self._extract_command_arg(event.message_str))
+            if resolution_error:
+                yield event.plain_result(resolution_error)
+                return
+            raw_prompt = self._clean_raw_prompt(prompt_without_resolution)
             if not raw_prompt:
-                yield event.plain_result(
-                    "用法：/画图 提示词\n"
-                    "例如：/画图 蓝发机器人少女，夜晚水面，赛博朋克"
-                )
+                yield event.plain_result(self._usage_text())
                 return
 
             config_error = self._check_config()
@@ -309,9 +344,10 @@ class DrawWithDuckPlugin(Star):
                     )
                     return
                 logger.info(
-                    f"submitting draw task route={route['mode']} workflow_id={route['workflow_id']}"
+                    f"submitting draw task route={route['mode']} workflow_id={route['workflow_id']} "
+                    f"resolution={self._format_resolution(resolution)}"
                 )
-                task_resp = await self._submit_task(final_prompt, route)
+                task_resp = await self._submit_task(final_prompt, route, resolution)
                 task_id = self._extract_task_id(task_resp)
                 if not task_id:
                     yield event.plain_result(
@@ -323,7 +359,15 @@ class DrawWithDuckPlugin(Star):
                 )
             except Exception as exc:
                 logger.error(f"submit draw task failed: {traceback.format_exc()}")
-                yield event.plain_result(f"提交任务失败：{exc}")
+                message = f"提交任务失败：{exc}"
+                if resolution is not None:
+                    message += (
+                        f"\n提示：自定义分辨率会写入节点 {WIDTH_NODE_ID}.{RESOLUTION_FIELD_NAME}、"
+                        f"{HEIGHT_NODE_ID}.{RESOLUTION_FIELD_NAME}，"
+                        "请确认工作流存在这两个 INTConstant 节点且节点 ID 未被重编号；"
+                        "去掉尺寸参数后重试可绕过此问题。"
+                    )
+                yield event.plain_result(message)
                 return
 
             task_info = {
@@ -338,6 +382,8 @@ class DrawWithDuckPlugin(Star):
                 "artist_mode": self.artist_mode,
                 "route_mode": route["mode"],
                 "workflow_id": route["workflow_id"],
+                "width": resolution[0] if resolution else None,
+                "height": resolution[1] if resolution else None,
                 "created_at": time.time(),
             }
             try:
@@ -352,6 +398,7 @@ class DrawWithDuckPlugin(Star):
                     f"或重试绘图。错误：{exc}"
                 )
                 msg += self._prompt_enhancement_notice(enhancement_status)
+                msg += self._resolution_notice(resolution)
                 if self.show_enhanced_prompt:
                     msg += f"\n最终正向提示词：{final_prompt}"
                 yield event.plain_result(msg)
@@ -366,6 +413,7 @@ class DrawWithDuckPlugin(Star):
 
             msg = f"任务已提交：{task_id}"
             msg += self._prompt_enhancement_notice(enhancement_status)
+            msg += self._resolution_notice(resolution)
             if self.show_enhanced_prompt:
                 msg += f"\n最终正向提示词：{final_prompt}"
             yield event.plain_result(msg)
@@ -377,13 +425,28 @@ class DrawWithDuckPlugin(Star):
         try:
             yield event.plain_result(
                 "鸭子图绘图插件\n"
-                "用法：/画图 提示词\n"
+                "用法：/画图 [宽 高] 提示词\n"
                 "示例：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
+                "自定义分辨率：/画图 1152 864 蓝发机器人少女\n"
+                "也支持：/画图 1152x864 蓝发机器人少女、/画图 -s 1152x864 蓝发机器人少女\n"
+                f"分辨率约束：单边 {self.resolution_min_side}~{self.resolution_max_side}，"
+                f"必须是 {self.resolution_step} 的整数倍，宽高比不超过 "
+                f"{MAX_RESOLUTION_ASPECT_RATIO:g}:1。\n"
+                "说明：尺寸决定工作流首段生成尺寸与画面宽高比，工作流后续超分阶段会把长边放大到自身设定值。\n"
                 "流程：当前会话模型增强并翻译提示词 -> RunningHub 生成鸭子图 -> SS_tools 解码 -> 返回解码后的图片。\n"
                 "关闭提示词增强后，只接受英文提示词；非英文输入不会提交 RunningHub。"
             )
         finally:
             event.stop_event()
+
+    def _usage_text(self) -> str:
+        return (
+            "用法：/画图 [宽 高] 提示词\n"
+            "例如：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
+            f"自定义分辨率：/画图 1152 864 蓝发机器人少女（单边 "
+            f"{self.resolution_min_side}~{self.resolution_max_side}，"
+            f"{self.resolution_step} 的整数倍）"
+        )
 
     def _extract_command_arg(self, message: str) -> str:
         text = (message or "").strip()
@@ -393,6 +456,99 @@ class DrawWithDuckPlugin(Star):
         if len(parts) == 1:
             return ""
         return parts[1].strip()
+
+    def _parse_size_token(self, token: str) -> tuple[int, int] | None:
+        match = RESOLUTION_SIZE_PATTERN.fullmatch(str(token or "").strip())
+        if not match:
+            return None
+        return int(match.group(1)), int(match.group(2))
+
+    def _parse_resolution(self, arg: str) -> tuple[tuple[int, int] | None, str, str]:
+        """从命令参数头部剥离分辨率，返回 (分辨率, 剩余提示词, 错误消息)。"""
+        text = str(arg or "").strip()
+        if not text:
+            return None, "", ""
+
+        tokens = text.split()
+        width: int | None = None
+        height: int | None = None
+        consumed = 0
+
+        if tokens[0].lower() in RESOLUTION_FLAG_NAMES:
+            if len(tokens) < 2:
+                return (
+                    None,
+                    text,
+                    "分辨率参数不完整：请在 -s / --size 后填写尺寸，"
+                    "例如 /画图 -s 1152x864 提示词。",
+                )
+            parsed = self._parse_size_token(tokens[1])
+            if parsed is None:
+                return (
+                    None,
+                    text,
+                    f"无法识别分辨率“{tokens[1]}”，请使用 宽x高 或 宽 高，"
+                    "例如 /画图 1152x864 提示词。",
+                )
+            width, height = parsed
+            consumed = 2
+        else:
+            parsed = self._parse_size_token(tokens[0])
+            if parsed is not None:
+                width, height = parsed
+                consumed = 1
+            elif (
+                len(tokens) >= 2
+                and RESOLUTION_DIGITS_PATTERN.fullmatch(tokens[0])
+                and RESOLUTION_DIGITS_PATTERN.fullmatch(tokens[1])
+            ):
+                width, height = int(tokens[0]), int(tokens[1])
+                consumed = 2
+
+        if width is None or height is None:
+            return None, text, ""
+
+        remaining = " ".join(tokens[consumed:]).strip()
+        if not self.custom_resolution_enabled:
+            return (
+                None,
+                remaining,
+                "插件配置已关闭自定义分辨率，已忽略尺寸参数。"
+                "请去掉尺寸后重试，例如 /画图 提示词。",
+            )
+        error = self._validate_resolution(width, height)
+        if error:
+            return None, remaining, error
+        return (width, height), remaining, ""
+
+    def _validate_resolution(self, width: int, height: int) -> str:
+        for label, value in (("宽度", width), ("高度", height)):
+            if value % self.resolution_step != 0:
+                return (
+                    f"分辨率{label} {value} 必须是 {self.resolution_step} 的整数倍，"
+                    "例如 /画图 1152 864 提示词。"
+                )
+            if not self.resolution_min_side <= value <= self.resolution_max_side:
+                return (
+                    f"分辨率{label} {value} 超出允许范围 "
+                    f"[{self.resolution_min_side}, {self.resolution_max_side}]，请调整后重试。"
+                )
+        long_side, short_side = max(width, height), min(width, height)
+        if short_side <= 0 or long_side / short_side > MAX_RESOLUTION_ASPECT_RATIO:
+            return (
+                f"分辨率宽高比不得超过 {MAX_RESOLUTION_ASPECT_RATIO:g}:1，请调整后重试。"
+            )
+        return ""
+
+    def _format_resolution(self, resolution: tuple[int, int] | None) -> str:
+        if not resolution:
+            return "workflow_default"
+        return f"{resolution[0]}x{resolution[1]}"
+
+    def _resolution_notice(self, resolution: tuple[int, int] | None) -> str:
+        if not resolution:
+            return ""
+        return f"\n分辨率：{resolution[0]}x{resolution[1]}（工作流超分后长边以其自身设定为准）"
 
     def _check_config(self) -> str:
         if not self.api_key:
@@ -840,8 +996,13 @@ class DrawWithDuckPlugin(Star):
                 return True
         return any(term in text for term in R18_CJK_TERMS)
 
-    async def _submit_task(self, prompt: str, route: dict[str, str]) -> dict[str, Any]:
-        node_info_list = self._build_node_info_list(prompt)
+    async def _submit_task(
+        self,
+        prompt: str,
+        route: dict[str, str],
+        resolution: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        node_info_list = self._build_node_info_list(prompt, resolution)
         payload: dict[str, Any] = {
             "addMetadata": self.add_metadata,
             "nodeInfoList": node_info_list,
@@ -860,7 +1021,11 @@ class DrawWithDuckPlugin(Star):
             raise RuntimeError(self._brief_json(data))
         return data
 
-    def _build_node_info_list(self, prompt: str) -> list[dict[str, Any]]:
+    def _build_node_info_list(
+        self,
+        prompt: str,
+        resolution: tuple[int, int] | None = None,
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = [
             {
                 "nodeId": POSITIVE_PROMPT_NODE_ID,
@@ -874,6 +1039,22 @@ class DrawWithDuckPlugin(Star):
                     "nodeId": NEGATIVE_PROMPT_NODE_ID,
                     "fieldName": PROMPT_FIELD_NAME,
                     "fieldValue": self.negative_prompt,
+                }
+            )
+        if resolution is not None:
+            width, height = resolution
+            items.append(
+                {
+                    "nodeId": WIDTH_NODE_ID,
+                    "fieldName": RESOLUTION_FIELD_NAME,
+                    "fieldValue": width,
+                }
+            )
+            items.append(
+                {
+                    "nodeId": HEIGHT_NODE_ID,
+                    "fieldName": RESOLUTION_FIELD_NAME,
+                    "fieldValue": height,
                 }
             )
         if self.duck_password:
