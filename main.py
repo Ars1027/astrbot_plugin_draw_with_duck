@@ -18,8 +18,8 @@ from .ss_tools_decoder import DuckDecodeError, decode_duck_image
 
 
 DEFAULT_POSITIVE_TEMPLATE = (
-    "masterpiece, best_quality, amazing_quality, detailed, newest, anime_coloring, "
-    "anime_screenshot, {prompt}"
+    "masterpiece, best quality, amazing quality, detailed, newest, anime coloring, "
+    "anime screenshot, {prompt}"
 )
 DUCK_DECODER_URL = "https://duck.airush.top/"
 DEFAULT_R18_WORKFLOW_ID = "2060002715337584642"
@@ -33,12 +33,8 @@ WIDTH_NODE_ID = "97"
 HEIGHT_NODE_ID = "98"
 PROMPT_FIELD_NAME = "text"
 RESOLUTION_FIELD_NAME = "value"
-DEFAULT_RESOLUTION_STEP = 16
-DEFAULT_RESOLUTION_MIN_SIDE = 512
-DEFAULT_RESOLUTION_MAX_SIDE = 2048
-MAX_RESOLUTION_ASPECT_RATIO = 3.0
-RESOLUTION_SIZE_PATTERN = re.compile(r"(\d{2,5})\s*[xX*×]\s*(\d{2,5})")
-RESOLUTION_DIGITS_PATTERN = re.compile(r"\d{2,5}")
+RESOLUTION_SIZE_PATTERN = re.compile(r"(\d+)\s*[xX*×]\s*(\d+)")
+RESOLUTION_DIGITS_PATTERN = re.compile(r"\d+")
 RESOLUTION_FLAG_NAMES = {"-s", "--size"}
 LEGACY_WORKFLOW_CONFIG_KEYS = (
     "prompt_delivery_mode",
@@ -161,7 +157,7 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     "astrbot_plugin_draw_with_duck",
     "Luochang",
     "按 SKILL.md 规则增强并翻译提示词，调用 RunningHub 生成鸭子图并用 SS_tools 解码后返回图片",
-    "v1.3.0",
+    "v1.3.1",
 )
 class DrawWithDuckPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -189,23 +185,6 @@ class DrawWithDuckPlugin(Star):
 
         self.custom_resolution_enabled = _as_bool(
             config.get("custom_resolution_enabled", True), True
-        )
-        self.resolution_step = max(
-            1, int(config.get("resolution_step", DEFAULT_RESOLUTION_STEP) or DEFAULT_RESOLUTION_STEP)
-        )
-        self.resolution_min_side = max(
-            64,
-            int(
-                config.get("resolution_min_side", DEFAULT_RESOLUTION_MIN_SIDE)
-                or DEFAULT_RESOLUTION_MIN_SIDE
-            ),
-        )
-        self.resolution_max_side = max(
-            self.resolution_min_side,
-            int(
-                config.get("resolution_max_side", DEFAULT_RESOLUTION_MAX_SIDE)
-                or DEFAULT_RESOLUTION_MAX_SIDE
-            ),
         )
 
         ignored_workflow_keys = [
@@ -429,9 +408,7 @@ class DrawWithDuckPlugin(Star):
                 "示例：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
                 "自定义分辨率：/画图 1152 864 蓝发机器人少女\n"
                 "也支持：/画图 1152x864 蓝发机器人少女、/画图 -s 1152x864 蓝发机器人少女\n"
-                f"分辨率约束：单边 {self.resolution_min_side}~{self.resolution_max_side}，"
-                f"必须是 {self.resolution_step} 的整数倍，宽高比不超过 "
-                f"{MAX_RESOLUTION_ASPECT_RATIO:g}:1。\n"
+                "宽高只需为正整数，不限制步长、单边范围或宽高比。\n"
                 "说明：尺寸决定工作流首段生成尺寸与画面宽高比，工作流后续超分阶段会把长边放大到自身设定值。\n"
                 "流程：当前会话模型增强并翻译提示词 -> RunningHub 生成鸭子图 -> SS_tools 解码 -> 返回解码后的图片。\n"
                 "关闭提示词增强后，只接受英文提示词；非英文输入不会提交 RunningHub。"
@@ -443,9 +420,7 @@ class DrawWithDuckPlugin(Star):
         return (
             "用法：/画图 [宽 高] 提示词\n"
             "例如：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
-            f"自定义分辨率：/画图 1152 864 蓝发机器人少女（单边 "
-            f"{self.resolution_min_side}~{self.resolution_max_side}，"
-            f"{self.resolution_step} 的整数倍）"
+            "自定义分辨率：/画图 1152 864 蓝发机器人少女（宽高为正整数）"
         )
 
     def _extract_command_arg(self, message: str) -> str:
@@ -522,22 +497,8 @@ class DrawWithDuckPlugin(Star):
         return (width, height), remaining, ""
 
     def _validate_resolution(self, width: int, height: int) -> str:
-        for label, value in (("宽度", width), ("高度", height)):
-            if value % self.resolution_step != 0:
-                return (
-                    f"分辨率{label} {value} 必须是 {self.resolution_step} 的整数倍，"
-                    "例如 /画图 1152 864 提示词。"
-                )
-            if not self.resolution_min_side <= value <= self.resolution_max_side:
-                return (
-                    f"分辨率{label} {value} 超出允许范围 "
-                    f"[{self.resolution_min_side}, {self.resolution_max_side}]，请调整后重试。"
-                )
-        long_side, short_side = max(width, height), min(width, height)
-        if short_side <= 0 or long_side / short_side > MAX_RESOLUTION_ASPECT_RATIO:
-            return (
-                f"分辨率宽高比不得超过 {MAX_RESOLUTION_ASPECT_RATIO:g}:1，请调整后重试。"
-            )
+        if width <= 0 or height <= 0:
+            return "分辨率宽度和高度必须为正整数，请调整后重试。"
         return ""
 
     def _format_resolution(self, resolution: tuple[int, int] | None) -> str:

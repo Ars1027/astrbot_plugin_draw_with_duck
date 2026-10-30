@@ -717,6 +717,12 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
             ("-s 1152x864 蓝发少女", (1152, 864), "蓝发少女"),
             ("--size 1152x864 蓝发少女", (1152, 864), "蓝发少女"),
             ("1024 1024", (1024, 1024), ""),
+            ("1150 865 蓝发少女", (1150, 865), "蓝发少女"),
+            ("256x512 蓝发少女", (256, 512), "蓝发少女"),
+            ("1152x4096 蓝发少女", (1152, 4096), "蓝发少女"),
+            ("2048x512 蓝发少女", (2048, 512), "蓝发少女"),
+            ("1 9 蓝发少女", (1, 9), "蓝发少女"),
+            ("100000x512 蓝发少女", (100000, 512), "蓝发少女"),
         )
         for raw, expected_resolution, expected_prompt in cases:
             with self.subTest(raw=raw):
@@ -727,7 +733,7 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
 
     def test_parse_resolution_does_not_swallow_plain_prompts(self):
         plugin, _ = _make_plugin()
-        for raw in ("蓝发少女", "2girls, blue hair", "1152 蓝发少女", "2 3 girls", "1girl in 2024"):
+        for raw in ("蓝发少女", "2girls, blue hair", "1152 蓝发少女", "1girl in 2024"):
             with self.subTest(raw=raw):
                 resolution, remaining, error = plugin._parse_resolution(raw)
                 self.assertIsNone(resolution)
@@ -737,11 +743,11 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
     def test_parse_resolution_rejects_invalid_sizes(self):
         plugin, _ = _make_plugin()
         cases = (
-            "1150 864 蓝发少女",
-            "1152 865 蓝发少女",
-            "256 512 蓝发少女",
-            "1152 4096 蓝发少女",
-            "2048 512 蓝发少女",
+            "0 864 蓝发少女",
+            "1152x0 蓝发少女",
+            "0x0 蓝发少女",
+            "-s -1x864 蓝发少女",
+            "-s 1.5x864 蓝发少女",
             "-s 蓝发少女",
             "-s 1152 蓝发少女",
         )
@@ -750,6 +756,15 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
                 resolution, _, error = plugin._parse_resolution(raw)
                 self.assertIsNone(resolution)
                 self.assertTrue(error)
+
+    def test_legacy_resolution_limits_are_ignored(self):
+        plugin, _ = _make_plugin(
+            resolution_step=16, resolution_min_side=512, resolution_max_side=2048
+        )
+        self.assertEqual(
+            plugin._parse_resolution("1150x4097 蓝发少女"),
+            ((1150, 4097), "蓝发少女", ""),
+        )
 
     def test_parse_resolution_rejected_when_custom_resolution_disabled(self):
         plugin, _ = _make_plugin(custom_resolution_enabled=False)
@@ -789,7 +804,7 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         plugin._submit_task = AsyncMock(return_value={"taskId": "task-res"})
         plugin._background_polling = AsyncMock()
-        event = _PersistentStopEvent("/画图 1152x864 蓝发少女")
+        event = _PersistentStopEvent("/画图 1150x4097 蓝发少女")
         generator = plugin.draw(event)
 
         progress = await anext(generator)
@@ -797,12 +812,12 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         submitted = await anext(generator)
 
         self.assertIn("任务已提交：task-res", submitted.text)
-        self.assertIn("分辨率：1152x864", submitted.text)
+        self.assertIn("分辨率：1150x4097", submitted.text)
         self.assertEqual(plugin._enhance_prompt.await_args.args[1], "蓝发少女")
-        self.assertEqual(plugin._submit_task.await_args.args[2], (1152, 864))
+        self.assertEqual(plugin._submit_task.await_args.args[2], (1150, 4097))
         stored = json.loads(plugin._kv["duck_task_task-res"])
-        self.assertEqual(stored["width"], 1152)
-        self.assertEqual(stored["height"], 864)
+        self.assertEqual(stored["width"], 1150)
+        self.assertEqual(stored["height"], 4097)
         with self.assertRaises(StopAsyncIteration):
             await anext(generator)
         await asyncio.gather(*list(plugin._tasks), return_exceptions=True)
@@ -811,12 +826,12 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin, _ = _make_plugin()
         plugin._enhance_prompt = AsyncMock()
         plugin._submit_task = AsyncMock()
-        event = _PersistentStopEvent("/画图 1150 864 蓝发少女")
+        event = _PersistentStopEvent("/画图 0 864 蓝发少女")
         generator = plugin.draw(event)
 
         rejection = await anext(generator)
 
-        self.assertIn("必须是 16 的整数倍", rejection.text)
+        self.assertIn("必须为正整数", rejection.text)
         plugin._enhance_prompt.assert_not_awaited()
         plugin._submit_task.assert_not_awaited()
         self.assertFalse(plugin._kv)
@@ -838,15 +853,9 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         for key in plugin_module.LEGACY_WORKFLOW_CONFIG_KEYS:
             self.assertNotIn(key, schema)
         self.assertEqual(schema["custom_resolution_enabled"]["default"], True)
-        self.assertEqual(schema["resolution_step"]["default"], 16)
-        self.assertEqual(schema["resolution_min_side"]["default"], 512)
-        self.assertEqual(schema["resolution_max_side"]["default"], 2048)
         self.assertEqual(default_plugin.custom_resolution_enabled, True)
-        self.assertEqual(default_plugin.resolution_step, 16)
-        self.assertEqual(default_plugin.resolution_min_side, 512)
-        self.assertEqual(default_plugin.resolution_max_side, 2048)
-        self.assertIn("version: v1.3.0", metadata)
-        self.assertIn('    "v1.3.0",', source)
+        self.assertIn("version: v1.3.1", metadata)
+        self.assertIn('    "v1.3.1",', source)
 
 
 if __name__ == "__main__":

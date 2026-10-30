@@ -46,8 +46,7 @@ AstrBot 鸭子图绘图插件。用户发送 `/画图 提示词` 后，插件默
 - `show_enhanced_prompt`：提交任务后显示实际发送给 RunningHub 的最终正向提示词，包含 `prompt_template` 中的预设内容。
 - `duck_password`：如果希望鸭子图加密，填写密码；解码时也会使用同一密码。
 - `custom_resolution_enabled`：是否允许用户在命令里自定义分辨率，默认开启。关闭后带尺寸的命令会被拒绝并提示去掉尺寸。
-- `resolution_step`：分辨率必须整除的步长，默认 16。
-- `resolution_min_side` / `resolution_max_side`：分辨率单边下限/上限，默认 512 / 2048。
+- 宽高只需为正整数，不限制步长、单边范围或宽高比；旧版 `resolution_step`、`resolution_min_side`、`resolution_max_side` 配置不再生效。
 - `send_duck_image`：兼容旧配置，仅在 `output_image_mode=decoded` 时作为附加鸭子图备份开关。
 
 默认随机画师列表：
@@ -84,7 +83,8 @@ AstrBot 鸭子图绘图插件。用户发送 `/画图 提示词` 后，插件默
 ```
 
 - 只有「`宽x高` 单 token」或「开头两个纯整数」才识别为分辨率；`/画图 2girls, blue hair` 不会被误判。
-- 校验不通过（非 `resolution_step` 整数倍、超出单边范围、宽高比超过 3:1）会直接回复用法，**不提交 RunningHub、不消耗点数**。
+- 宽高为正整数即可提交，例如 `1150x865`、`256x512`、`4096x512`；不要求 16 的倍数，也不限制单边范围或宽高比。零尺寸会直接拒绝，不提交 RunningHub。
+- 实际可生成的尺寸仍由 RunningHub 工作流和模型决定；插件会原样传递尺寸，不自动缩放或取整。
 - 分辨率只决定**首段生成尺寸**与**画面宽高比**。当前线上工作流的超分阶段会把长边统一放大到 2048 再精修，因此 `1152x864` 的最终出图约为 `2048x1536`，并非严格等于用户输入值。
 
 ### 提示词降级规则

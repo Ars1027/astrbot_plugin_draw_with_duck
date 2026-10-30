@@ -103,7 +103,7 @@
   "prompt_template": {
     "description": "最终正向提示词模板，使用 {prompt} 插入增强结果或英文直投提示词",
     "type": "text",
-    "default": "masterpiece, best_quality, amazing_quality, detailed, newest, anime_coloring, anime_screenshot, {prompt}"
+    "default": "masterpiece, best quality, amazing quality, detailed, newest, anime coloring, anime screenshot, {prompt}"
   },
   "artist_mode": {
     "description": "画师选择模式",
@@ -134,24 +134,7 @@
     "description": "允许用户在命令中自定义分辨率",
     "type": "bool",
     "default": true,
-    "hint": "开启后可发送 /画图 1152 864 提示词 或 /画图 1152x864 提示词。尺寸写入工作流节点 97.value（宽）与 98.value（高），普通与 R18 工作流都必须存在这两个 INTConstant 节点，否则会提交失败。不写尺寸时不下发，使用工作流自身默认值。分辨率只决定首段生成尺寸与画面宽高比，工作流后续超分阶段仍会把长边放大到自身设定值。"
-  },
-  "resolution_step": {
-    "description": "自定义分辨率必须整除的步长",
-    "type": "int",
-    "default": 16,
-    "hint": "默认 16；不是该值的整数倍会拒绝提交"
-  },
-  "resolution_min_side": {
-    "description": "自定义分辨率单边下限",
-    "type": "int",
-    "default": 512
-  },
-  "resolution_max_side": {
-    "description": "自定义分辨率单边上限",
-    "type": "int",
-    "default": 2048,
-    "hint": "上限越高越容易超时或显存不足；宽高比另受 3:1 限制"
+    "hint": "开启后可发送 /画图 1152 864 提示词 或 /画图 1152x864 提示词。尺寸写入工作流节点 97.value（宽）与 98.value（高），普通与 R18 工作流都必须存在这两个 INTConstant 节点，否则会提交失败。宽高只需为正整数，不限制步长、单边范围和宽高比；旧版 resolution_step、resolution_min_side、resolution_max_side 配置不再生效。不写尺寸时不下发，使用工作流自身默认值。分辨率只决定首段生成尺寸与画面宽高比，工作流后续超分阶段仍会把长边放大到自身设定值。"
   },
   "duck_password": {
     "description": "鸭子图加密/解码密码（留空则不加密）",
