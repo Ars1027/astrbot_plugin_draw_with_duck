@@ -1,0 +1,251 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_sft_bf16.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "UNETLoader"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3.5_9b_bf16.safetensors",
+      "type": "moss_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "CLIPLoader"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "_meta": {
+      "title": "VAELoader"
+    }
+  },
+  "5": {
+    "class_type": "SkipLayerGuidanceDiTSimple",
+    "inputs": {
+      "double_layers": "",
+      "single_layers": "22",
+      "start_percent": 0.0,
+      "end_percent": 1.0,
+      "model": [
+        "41",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SkipLayerGuidanceDiTSimple"
+    }
+  },
+  "11": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "A cinematic photograph of an ancient Chinese town beside a river at night. Warm lanterns illuminate wooden buildings and reflect in the water. Mist drifts between distant mountains, with natural textures and soft moonlight.",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive prompt (11.text)"
+    }
+  },
+  "12": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Negative prompt (12.text)"
+    }
+  },
+  "40": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": [
+        "97",
+        0
+      ],
+      "height": [
+        "98",
+        0
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "EmptyFlux2LatentImage"
+    }
+  },
+  "20": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 50,
+      "denoise": 1.0,
+      "model": [
+        "41",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "BasicScheduler"
+    }
+  },
+  "22": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 338837140925108
+    },
+    "_meta": {
+      "title": "RandomNoise"
+    }
+  },
+  "23": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "cfg": 3.0,
+      "model": [
+        "5",
+        0
+      ],
+      "positive": [
+        "11",
+        0
+      ],
+      "negative": [
+        "12",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "CFGGuider"
+    }
+  },
+  "24": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "KSamplerSelect"
+    }
+  },
+  "29": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "22",
+        0
+      ],
+      "guider": [
+        "23",
+        0
+      ],
+      "sampler": [
+        "24",
+        0
+      ],
+      "latent_image": [
+        "40",
+        0
+      ],
+      "sigmas": [
+        "20",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced"
+    }
+  },
+  "86": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "MOSS_SFT_BF16_Duck",
+      "images": [
+        "100",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SaveImage"
+    }
+  },
+  "31": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "vae": [
+        "3",
+        0
+      ],
+      "samples": [
+        "29",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAEDecode"
+    }
+  },
+  "41": {
+    "class_type": "ModelSamplingAuraFlow",
+    "inputs": {
+      "shift": 5.0,
+      "sampling": "flow",
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Flow Shift = 5"
+    }
+  },
+  "97": {
+    "class_type": "INTConstant",
+    "inputs": {
+      "value": 1536
+    },
+    "_meta": {
+      "title": "Width (97.value)"
+    }
+  },
+  "98": {
+    "class_type": "INTConstant",
+    "inputs": {
+      "value": 1024
+    },
+    "_meta": {
+      "title": "Height (98.value)"
+    }
+  },
+  "100": {
+    "class_type": "DuckHideNode",
+    "inputs": {
+      "password": "",
+      "title": "MOSS Image",
+      "fps": 16,
+      "compress": 2,
+      "combine_video": true,
+      "images": [
+        "31",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Duck output (100.password)"
+    }
+  }
+}

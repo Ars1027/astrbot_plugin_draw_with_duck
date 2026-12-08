@@ -11,9 +11,11 @@ import aiohttp
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.platform import MessageType
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
+from .mirage import save_mirage
 from .ss_tools_decoder import DuckDecodeError, decode_duck_image
 
 
@@ -33,6 +35,21 @@ WIDTH_NODE_ID = "97"
 HEIGHT_NODE_ID = "98"
 PROMPT_FIELD_NAME = "text"
 RESOLUTION_FIELD_NAME = "value"
+MOSS_PROMPT_NODE_ID = "1360"
+MOSS_LATENT_NODE_ID = "7"
+MOSS_DUCK_PASSWORD_NODE_ID = "1539"
+# 2 MP presets rounded to the MOSS latent's 16-pixel grid.
+MOSS_RESOLUTION_MULTIPLE = 16
+MOSS_RESOLUTION_PRESETS = {
+    "1:1": (1456, 1456),
+    "2:3": (1184, 1776),
+    "3:2": (1776, 1184),
+    "3:4": (1248, 1680),
+    "4:3": (1680, 1248),
+    "9:16": (1088, 1936),
+    "16:9": (1936, 1088),
+    "21:9": (2208, 944),
+}
 RESOLUTION_SIZE_PATTERN = re.compile(r"(\d+)\s*[xX*×]\s*(\d+)")
 RESOLUTION_DIGITS_PATTERN = re.compile(r"\d+")
 RESOLUTION_FLAG_NAMES = {"-s", "--size"}
@@ -44,6 +61,7 @@ LEGACY_WORKFLOW_CONFIG_KEYS = (
     "duck_password_node_id",
 )
 PROMPT_ENHANCEMENT_DISABLED = "disabled"
+PROMPT_MOSS_LAYOUT_DIRECT = "moss_layout_direct"
 PROMPT_ENHANCEMENT_SUCCESS = "enhanced"
 PROMPT_ENHANCEMENT_NO_PROVIDER = "no_provider_fallback"
 PROMPT_ENHANCEMENT_TIMEOUT = "timeout_fallback"
@@ -157,7 +175,7 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     "astrbot_plugin_draw_with_duck",
     "Luochang",
     "按 SKILL.md 规则增强并翻译提示词，调用 RunningHub 生成鸭子图并用 SS_tools 解码后返回图片",
-    "v1.3.1",
+    "v1.4.0",
 )
 class DrawWithDuckPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -175,6 +193,22 @@ class DrawWithDuckPlugin(Star):
         self.query_api_base = str(
             config.get("query_api_base", self.api_base) or self.api_base
         ).rstrip("/")
+        self.moss_api_key = str(config.get("moss_api_key", "") or "").strip()
+        self.moss_workflow_id = str(config.get("moss_workflow_id", "") or "").strip()
+        self.moss_api_base = str(
+            config.get("moss_api_base", "") or self.api_base
+        ).rstrip("/")
+        self.moss_query_api_base = str(
+            config.get("moss_query_api_base", "") or self.moss_api_base
+        ).rstrip("/")
+        self.moss_r18_api_key = str(config.get("moss_r18_api_key", "") or "").strip()
+        self.moss_r18_workflow_id = str(
+            config.get("moss_r18_workflow_id", "") or ""
+        ).strip()
+        self.moss_instance_type = str(
+            config.get("moss_instance_type", "plus") or "plus"
+        ).strip()
+        self.moss_prompt_template = str(config.get("moss_prompt_template", "{prompt}") or "{prompt}")
         self.add_metadata = _as_bool(config.get("add_metadata", True), True)
         self.instance_type = str(config.get("instance_type", "default") or "default").strip()
         self.use_personal_queue = _as_bool(config.get("use_personal_queue", False), False)
@@ -192,7 +226,7 @@ class DrawWithDuckPlugin(Star):
         ]
         if ignored_workflow_keys:
             logger.warning(
-                "legacy workflow routing settings are ignored; using fixed nodes "
+                "legacy workflow routing settings are ignored; ANIMA uses fixed nodes "
                 f"11.text/12.text/97.value/98.value/100.password: {', '.join(ignored_workflow_keys)}"
             )
 
@@ -228,6 +262,7 @@ class DrawWithDuckPlugin(Star):
             logger.warning(f"invalid output_image_mode={self.output_image_mode}, fallback to decoded")
             self.output_image_mode = "decoded"
         self.send_duck_image = _as_bool(config.get("send_duck_image", False), False)
+        self.forward_source_umo = str(config.get("forward_source_umo") or "").strip()
 
         self.max_retries = max(1, int(config.get("max_retries", 60) or 60))
         self.poll_interval = max(1, int(config.get("poll_interval", 5) or 5))
@@ -256,26 +291,67 @@ class DrawWithDuckPlugin(Star):
     @filter.command("画图", alias={"drawduck", "duckdraw"}, priority=1)
     async def draw(self, event: AstrMessageEvent):
         try:
+            command_arg = self._extract_command_arg(event.message_str)
+            mirage = False
+            group_id = ""
+            while command_arg:
+                head, *rest = command_arg.split(maxsplit=1)
+                if head == "幻影坦克":
+                    mirage = True
+                elif head == "转发" or head.startswith("转发到"):
+                    match = re.fullmatch(r"转发到([1-9][0-9]*)", head)
+                    if not match:
+                        yield event.plain_result("请在「转发到」后直接填写 QQ 群号，例如 转发到638361326。")
+                        return
+                    if group_id:
+                        yield event.plain_result("每次画图只能指定一个目标群。")
+                        return
+                    group_id = match[1]
+                else:
+                    break
+                command_arg = rest[0] if rest else ""
+            forward_target = ""
+            if group_id:
+                if not event.is_private_chat():
+                    yield event.plain_result("转发只能从配置的来源私聊发起。")
+                    return
+                if not self.forward_source_umo:
+                    yield event.plain_result("请先在插件配置中填写来源私聊 forward_source_umo。")
+                    return
+                if event.unified_msg_origin != self.forward_source_umo:
+                    yield event.plain_result("当前私聊无权使用转发。")
+                    return
+                forward_target = f"{event.get_platform_id()}:{MessageType.GROUP_MESSAGE.value}:{group_id}"
+            model, command_arg = self._parse_model(command_arg)
             (
                 resolution,
                 prompt_without_resolution,
                 resolution_error,
-            ) = self._parse_resolution(self._extract_command_arg(event.message_str))
+            ) = self._parse_resolution(command_arg, model)
             if resolution_error:
                 yield event.plain_result(resolution_error)
                 return
-            raw_prompt = self._clean_raw_prompt(prompt_without_resolution)
+            is_moss_layout = model == "moss" and self._is_moss_layout_prompt(
+                prompt_without_resolution
+            )
+            raw_prompt = (
+                prompt_without_resolution
+                if is_moss_layout
+                else self._clean_raw_prompt(prompt_without_resolution)
+            )
             if not raw_prompt:
                 yield event.plain_result(self._usage_text())
                 return
 
-            config_error = self._check_config()
+            config_error = self._check_config(model, use_prompt_template=not is_moss_layout)
             if config_error:
                 yield event.plain_result(config_error)
                 return
 
-            if not self.enhance_prompt and not self._is_english_compatible_prompt(
-                raw_prompt
+            if (
+                not is_moss_layout
+                and not self.enhance_prompt
+                and not self._is_english_compatible_prompt(raw_prompt)
             ):
                 logger.warning(
                     "prompt submission aborted status=disabled non_english_letters=true"
@@ -285,7 +361,9 @@ class DrawWithDuckPlugin(Star):
                 )
                 return
 
-            if self.enhance_prompt:
+            if is_moss_layout:
+                progress_message = "收到 MOSS 布局 JSON，正在按原文提交 RunningHub 任务。"
+            elif self.enhance_prompt:
                 progress_message = "收到，正在润色提示词并提交 RunningHub 任务。"
             else:
                 progress_message = (
@@ -294,10 +372,15 @@ class DrawWithDuckPlugin(Star):
             yield event.plain_result(progress_message)
 
             try:
-                enhanced_prompt, enhancement_status = await self._enhance_prompt(
-                    event, raw_prompt
-                )
-                if not self._is_english_compatible_prompt(enhanced_prompt):
+                if is_moss_layout:
+                    enhanced_prompt, enhancement_status = raw_prompt, PROMPT_MOSS_LAYOUT_DIRECT
+                else:
+                    enhanced_prompt, enhancement_status = await self._enhance_prompt(
+                        event, raw_prompt
+                    )
+                if not is_moss_layout and not self._is_english_compatible_prompt(
+                    enhanced_prompt
+                ):
                     abort_status = (
                         PROMPT_ENHANCEMENT_INVALID
                         if enhancement_status == PROMPT_ENHANCEMENT_SUCCESS
@@ -311,9 +394,15 @@ class DrawWithDuckPlugin(Star):
                         self._prompt_submission_abort_message(abort_status)
                     )
                     return
-                route = self._select_runninghub_route(enhanced_prompt)
-                final_prompt = self._build_final_prompt(enhanced_prompt)
-                if not self._is_english_compatible_prompt(final_prompt):
+                route = self._select_runninghub_route(enhanced_prompt, model)
+                final_prompt = (
+                    raw_prompt
+                    if is_moss_layout
+                    else self._build_final_prompt(enhanced_prompt, model)
+                )
+                if not is_moss_layout and not self._is_english_compatible_prompt(
+                    final_prompt
+                ):
                     logger.warning(
                         "prompt submission aborted "
                         "status=invalid_final_prompt non_english_letters=true"
@@ -339,7 +428,12 @@ class DrawWithDuckPlugin(Star):
             except Exception as exc:
                 logger.error(f"submit draw task failed: {traceback.format_exc()}")
                 message = f"提交任务失败：{exc}"
-                if resolution is not None:
+                if resolution is not None and model == "moss":
+                    message += (
+                        f"\n请确认所选 MOSS 工作流的节点 {MOSS_LATENT_NODE_ID} "
+                        "是 EmptyFlux2LatentImage，且 width 和 height 可直接填写。"
+                    )
+                elif resolution is not None:
                     message += (
                         f"\n提示：自定义分辨率会写入节点 {WIDTH_NODE_ID}.{RESOLUTION_FIELD_NAME}、"
                         f"{HEIGHT_NODE_ID}.{RESOLUTION_FIELD_NAME}，"
@@ -353,13 +447,16 @@ class DrawWithDuckPlugin(Star):
                 "task_id": task_id,
                 "umo": event.unified_msg_origin,
                 "sender_id": str(event.get_sender_id()),
+                "mirage": mirage,
+                "forward_target_umo": forward_target,
                 "raw_prompt": raw_prompt,
                 "enhanced_prompt": enhanced_prompt,
                 "prompt_enhancement_status": enhancement_status,
                 "final_prompt": final_prompt,
                 "prompt_output_style": self.prompt_output_style,
-                "artist_mode": self.artist_mode,
+                "artist_mode": "none" if model == "moss" else self.artist_mode,
                 "route_mode": route["mode"],
+                "model": model,
                 "workflow_id": route["workflow_id"],
                 "width": resolution[0] if resolution else None,
                 "height": resolution[1] if resolution else None,
@@ -390,7 +487,7 @@ class DrawWithDuckPlugin(Star):
             task.add_done_callback(self._on_background_task_done)
             logger.info(f"background polling scheduled task_id={task_id}")
 
-            msg = f"任务已提交：{task_id}"
+            msg = f"任务已提交：{task_id}\n模型：{model.upper()}"
             msg += self._prompt_enhancement_notice(enhancement_status)
             msg += self._resolution_notice(resolution)
             if self.show_enhanced_prompt:
@@ -404,24 +501,39 @@ class DrawWithDuckPlugin(Star):
         try:
             yield event.plain_result(
                 "鸭子图绘图插件\n"
-                "用法：/画图 [宽 高] 提示词\n"
+                "用法：/画图 [幻影坦克] [转发到<群号>] [anima|moss] [宽 高] 提示词\n"
+                "例如 /画图 幻影坦克 转发到638361326 moss 1024x1024 雨夜古城。两个开关可单独用或交换顺序。\n"
+                "幻影坦克生成带文字封面的 APNG。目标群只收到一张图片。\n"
+                "在来源私聊用 /sid 获取 UMO，填入 forward_source_umo；目标群号随指令指定。\n"
+                "不写模型默认 ANIMA。例如 /画图 moss 16:9 雨夜古城。\n"
                 "示例：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
                 "自定义分辨率：/画图 1152 864 蓝发机器人少女\n"
                 "也支持：/画图 1152x864 蓝发机器人少女、/画图 -s 1152x864 蓝发机器人少女\n"
-                "宽高只需为正整数，不限制步长、单边范围或宽高比。\n"
-                "说明：尺寸决定工作流首段生成尺寸与画面宽高比，工作流后续超分阶段会把长边放大到自身设定值。\n"
+                "ANIMA 宽高为正整数。MOSS 宽高须为 16 的倍数，"
+                "例如 /画图 moss 1408x1120 雨夜古城。\n"
+                "MOSS 的 2 MP 比例预设：\n"
+                f"{self._moss_resolution_options()}\n"
+                "MOSS 使用工作流自带的画师串和负向提示词。\n"
+                "说明：尺寸决定首段生成尺寸，最终大小由所选工作流决定。\n"
                 "流程：当前会话模型增强并翻译提示词 -> RunningHub 生成鸭子图 -> SS_tools 解码 -> 返回解码后的图片。\n"
-                "关闭提示词增强后，只接受英文提示词；非英文输入不会提交 RunningHub。"
+                "MOSS 布局 JSON 会原样提交，可含中文对白。普通提示词在关闭增强后须用英文。"
             )
         finally:
             event.stop_event()
 
     def _usage_text(self) -> str:
         return (
-            "用法：/画图 [宽 高] 提示词\n"
+            "用法：/画图 [幻影坦克] [转发到<群号>] [anima|moss] [宽 高] 提示词\n"
             "例如：/画图 蓝发机器人少女，夜晚水面，赛博朋克\n"
-            "自定义分辨率：/画图 1152 864 蓝发机器人少女（宽高为正整数）"
+            "自定义分辨率：/画图 anima 1152 864 蓝发机器人少女\n"
+            "MOSS：/画图 moss 1408x1120 雨夜古城（也可用 16:9 等比例预设）"
         )
+
+    def _parse_model(self, command_arg: str) -> tuple[str, str]:
+        parts = command_arg.strip().split(maxsplit=1)
+        if parts and parts[0].lower() in {"anima", "moss"}:
+            return parts[0].lower(), parts[1] if len(parts) > 1 else ""
+        return "anima", command_arg
 
     def _extract_command_arg(self, message: str) -> str:
         text = (message or "").strip()
@@ -438,18 +550,27 @@ class DrawWithDuckPlugin(Star):
             return None
         return int(match.group(1)), int(match.group(2))
 
-    def _parse_resolution(self, arg: str) -> tuple[tuple[int, int] | None, str, str]:
+    def _moss_resolution_options(self) -> str:
+        return "、".join(
+            f"{ratio} ({width}×{height})"
+            for ratio, (width, height) in MOSS_RESOLUTION_PRESETS.items()
+        )
+
+    def _parse_resolution(
+        self, arg: str, model: str = "anima"
+    ) -> tuple[tuple[int, int] | None, str, str]:
         """从命令参数头部剥离分辨率，返回 (分辨率, 剩余提示词, 错误消息)。"""
         text = str(arg or "").strip()
         if not text:
             return None, "", ""
 
-        tokens = text.split()
+        tokens = text.split(maxsplit=2)
         width: int | None = None
         height: int | None = None
         consumed = 0
 
-        if tokens[0].lower() in RESOLUTION_FLAG_NAMES:
+        has_size_flag = tokens[0].lower() in RESOLUTION_FLAG_NAMES
+        if has_size_flag:
             if len(tokens) < 2:
                 return (
                     None,
@@ -457,21 +578,30 @@ class DrawWithDuckPlugin(Star):
                     "分辨率参数不完整：请在 -s / --size 后填写尺寸，"
                     "例如 /画图 -s 1152x864 提示词。",
                 )
-            parsed = self._parse_size_token(tokens[1])
-            if parsed is None:
+        size_token_index = 1 if has_size_flag else 0
+        size_token = tokens[size_token_index]
+        if model == "moss" and re.fullmatch(r"\d+:\d+", size_token):
+            preset = MOSS_RESOLUTION_PRESETS.get(size_token)
+            if preset is None:
                 return (
                     None,
                     text,
-                    f"无法识别分辨率“{tokens[1]}”，请使用 宽x高 或 宽 高，"
-                    "例如 /画图 1152x864 提示词。",
+                    f"MOSS 不支持比例 {size_token}。可用预设：{self._moss_resolution_options()}。",
                 )
-            width, height = parsed
-            consumed = 2
+            width, height = preset
+            consumed = size_token_index + 1
         else:
-            parsed = self._parse_size_token(tokens[0])
+            parsed = self._parse_size_token(size_token)
             if parsed is not None:
                 width, height = parsed
-                consumed = 1
+                consumed = size_token_index + 1
+            elif has_size_flag:
+                return (
+                    None,
+                    text,
+                    f"无法识别分辨率“{size_token}”，请用 -s 宽x高，"
+                    "例如 /画图 -s 1152x864 提示词。",
+                )
             elif (
                 len(tokens) >= 2
                 and RESOLUTION_DIGITS_PATTERN.fullmatch(tokens[0])
@@ -483,7 +613,7 @@ class DrawWithDuckPlugin(Star):
         if width is None or height is None:
             return None, text, ""
 
-        remaining = " ".join(tokens[consumed:]).strip()
+        remaining = text.split(maxsplit=consumed)[consumed] if len(tokens) > consumed else ""
         if not self.custom_resolution_enabled:
             return (
                 None,
@@ -494,6 +624,14 @@ class DrawWithDuckPlugin(Star):
         error = self._validate_resolution(width, height)
         if error:
             return None, remaining, error
+        if model == "moss" and (
+            width % MOSS_RESOLUTION_MULTIPLE or height % MOSS_RESOLUTION_MULTIPLE
+        ):
+            return (
+                None,
+                remaining,
+                "MOSS 的宽度和高度都必须是 16 的倍数，例如 1408x1120。",
+            )
         return (width, height), remaining, ""
 
     def _validate_resolution(self, width: int, height: int) -> str:
@@ -509,24 +647,29 @@ class DrawWithDuckPlugin(Star):
     def _resolution_notice(self, resolution: tuple[int, int] | None) -> str:
         if not resolution:
             return ""
-        return f"\n分辨率：{resolution[0]}x{resolution[1]}（工作流超分后长边以其自身设定为准）"
+        return f"\n分辨率：{resolution[0]}x{resolution[1]}（最终尺寸以所选工作流为准）"
 
-    def _check_config(self) -> str:
-        if not self.api_key:
-            return "请先在插件配置中填写 runninghub_api_key。"
-        if not self.workflow_id:
-            return "请先在插件配置中填写 workflow_id，即 RunningHub 工作流 ID。"
+    def _check_config(self, model: str = "anima", *, use_prompt_template: bool = True) -> str:
+        is_moss = model == "moss"
+        if not (self.moss_api_key if is_moss else self.api_key):
+            return f"请先在插件配置中填写 {'moss_api_key' if is_moss else 'runninghub_api_key'}。"
+        if not (self.moss_workflow_id if is_moss else self.workflow_id):
+            return f"请先在插件配置中填写 {'moss_workflow_id' if is_moss else 'workflow_id'}，即 RunningHub 工作流 ID。"
+        if not use_prompt_template:
+            return ""
+        template_name = "moss_prompt_template" if is_moss else "prompt_template"
+        template = self.moss_prompt_template if is_moss else self.prompt_template
         template_sentinel = "astrbot_prompt_sentinel"
         try:
-            rendered_template = self.prompt_template.format(
+            rendered_template = template.format(
                 prompt=template_sentinel
             )
         except Exception:
-            return "prompt_template 格式无效，请保留可用的 {prompt} 占位符。"
+            return template_name + " 格式无效，请保留可用的 {prompt} 占位符。"
         if template_sentinel not in rendered_template:
-            return "prompt_template 必须包含 {prompt} 占位符。"
+            return template_name + " 必须包含 {prompt} 占位符。"
         if not self._is_english_compatible_prompt(rendered_template):
-            return "prompt_template 只能包含英文提示词、数字和标点。"
+            return template_name + " 只能包含英文提示词、数字和标点。"
         return ""
 
     async def _enhance_prompt(
@@ -635,6 +778,8 @@ class DrawWithDuckPlugin(Star):
         return fallback_prompt, fallback_status
 
     def _prompt_enhancement_notice(self, status: str) -> str:
+        if status == PROMPT_MOSS_LAYOUT_DIRECT:
+            return "\n已原样使用 MOSS 布局 JSON。"
         if status == PROMPT_ENHANCEMENT_DISABLED:
             return "\n提示词增强已关闭，已直接使用英文原提示词。"
         if status == PROMPT_ENHANCEMENT_TIMEOUT:
@@ -662,7 +807,7 @@ class DrawWithDuckPlugin(Star):
             reason = "提示词润色失败，且原提示词包含非英文文字，无法安全降级。"
         return (
             f"{reason}\n"
-            "当前工作流只支持向最终文本编码节点提交英文提示词。请开启提示词增强后重试，"
+            "普通提示词需要以英文提交。请开启提示词增强后重试，"
             "或改用英文提示词。\n"
             "未提交 RunningHub 任务，不会消耗本次绘图点数。"
         )
@@ -670,6 +815,21 @@ class DrawWithDuckPlugin(Star):
     def _clean_raw_prompt(self, text: str) -> str:
         text = str(text or "").strip()
         return re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", text).strip()
+
+    def _is_moss_layout_prompt(self, text: str) -> bool:
+        if not text.startswith("{"):
+            return False
+        try:
+            layout = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        return (
+            isinstance(layout, dict)
+            and isinstance(layout.get("summary"), dict)
+            and isinstance(layout.get("items"), list)
+            and layout.get("bbox_coord_space") == "abs_centralized"
+            and layout.get("bbox_format") == "yxyx"
+        )
 
     def _is_english_compatible_prompt(self, text: str) -> bool:
         text = str(text or "").strip()
@@ -853,12 +1013,17 @@ class DrawWithDuckPlugin(Star):
 
         return ", ".join(tags)
 
-    def _build_final_prompt(self, prompt: str) -> str:
+    def _build_final_prompt(self, prompt: str, model: str = "anima") -> str:
+        template = self.moss_prompt_template if model == "moss" else self.prompt_template
         try:
-            final_prompt = self.prompt_template.format(prompt=prompt)
+            final_prompt = template.format(prompt=prompt)
         except Exception:
-            final_prompt = DEFAULT_POSITIVE_TEMPLATE.format(prompt=prompt)
-        return self._apply_artist_prompt(final_prompt.strip())
+            fallback = "{prompt}" if model == "moss" else DEFAULT_POSITIVE_TEMPLATE
+            final_prompt = fallback.format(prompt=prompt)
+        final_prompt = final_prompt.strip()
+        if model == "moss":
+            return final_prompt
+        return self._apply_artist_prompt(final_prompt)
 
     def _apply_artist_prompt(self, prompt: str) -> str:
         artist = self._select_artist_id()
@@ -906,7 +1071,13 @@ class DrawWithDuckPlugin(Star):
     def _prompt_has_artist(self, prompt: str, artist: str) -> bool:
         return bool(re.search(rf"(?<![a-zA-Z0-9_]){re.escape(artist)}(?![a-zA-Z0-9_])", prompt, re.IGNORECASE))
 
-    def _select_runninghub_route(self, enhanced_prompt: str) -> dict[str, str]:
+    def _select_runninghub_route(
+        self, enhanced_prompt: str, model: str = "anima"
+    ) -> dict[str, str]:
+        if model == "moss":
+            return self._moss_runninghub_route(
+                self.r18_review_enabled and self._is_r18_prompt(enhanced_prompt)
+            )
         if not self.r18_review_enabled:
             return self._normal_runninghub_route()
         if not self._is_r18_prompt(enhanced_prompt):
@@ -932,7 +1103,33 @@ class DrawWithDuckPlugin(Star):
             "query_api_base": self.query_api_base,
         }
 
+    def _moss_runninghub_route(self, r18: bool = False) -> dict[str, str]:
+        api_key = self.moss_r18_api_key if r18 else self.moss_api_key
+        workflow_id = self.moss_r18_workflow_id if r18 else self.moss_workflow_id
+        prefix = "moss_r18" if r18 else "moss"
+        if not api_key:
+            raise RuntimeError(f"MOSS 任务需要配置 {prefix}_api_key。")
+        if not workflow_id:
+            raise RuntimeError(f"MOSS 任务需要配置 {prefix}_workflow_id。")
+        return {
+            "mode": R18_ROUTE_R18 if r18 else R18_ROUTE_NORMAL,
+            "model": "moss",
+            "api_key": api_key,
+            "workflow_id": workflow_id,
+            "api_base": self.moss_api_base,
+            "query_api_base": self.moss_query_api_base,
+            "instance_type": self.moss_instance_type,
+        }
+
     def _route_from_task_info(self, task_info: dict[str, Any]) -> dict[str, str]:
+        if task_info.get("model") == "moss":
+            route = self._moss_runninghub_route(
+                task_info.get("route_mode") == R18_ROUTE_R18
+            )
+            route["workflow_id"] = str(
+                task_info.get("workflow_id") or route["workflow_id"]
+            )
+            return route
         if task_info.get("route_mode") == R18_ROUTE_R18:
             if not self.r18_api_key:
                 raise RuntimeError("R18 任务需要使用 r18_api_key 查询结果，但当前未配置 r18_api_key。")
@@ -963,11 +1160,13 @@ class DrawWithDuckPlugin(Star):
         route: dict[str, str],
         resolution: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
-        node_info_list = self._build_node_info_list(prompt, resolution)
+        node_info_list = self._build_node_info_list(
+            prompt, resolution, route.get("model", "anima")
+        )
         payload: dict[str, Any] = {
             "addMetadata": self.add_metadata,
             "nodeInfoList": node_info_list,
-            "instanceType": self.instance_type,
+            "instanceType": route.get("instance_type", self.instance_type),
             "usePersonalQueue": self.use_personal_queue,
         }
         if self.retain_seconds > 0:
@@ -986,8 +1185,37 @@ class DrawWithDuckPlugin(Star):
         self,
         prompt: str,
         resolution: tuple[int, int] | None = None,
+        model: str = "anima",
     ) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = [
+        items: list[dict[str, Any]]
+        if model == "moss":
+            items = [
+                {
+                    "nodeId": MOSS_PROMPT_NODE_ID,
+                    "fieldName": "prompt",
+                    "fieldValue": prompt,
+                }
+            ]
+            if resolution is not None:
+                for field, value in zip(("width", "height"), resolution, strict=True):
+                    items.append(
+                        {
+                            "nodeId": MOSS_LATENT_NODE_ID,
+                            "fieldName": field,
+                            "fieldValue": value,
+                        }
+                    )
+            if self.duck_password:
+                items.append(
+                    {
+                        "nodeId": MOSS_DUCK_PASSWORD_NODE_ID,
+                        "fieldName": "password",
+                        "fieldValue": self.duck_password,
+                    }
+                )
+            return items
+
+        items = [
             {
                 "nodeId": POSITIVE_PROMPT_NODE_ID,
                 "fieldName": PROMPT_FIELD_NAME,
@@ -1092,12 +1320,28 @@ class DrawWithDuckPlugin(Star):
                 raise RuntimeError(f"no output url in response: {self._brief_json(outputs)}")
 
             paths = await self._download_and_decode(task_id, duck_url)
-            send_status = await self._send_result(
-                notification_umo, paths["decoded"], paths.get("duck")
-            )
+            result_path = paths["decoded"]
+            if task_info.get("mirage"):
+                output = self._data_dir() / "mirage" / f"{task_id}.png"
+                try:
+                    await asyncio.to_thread(save_mirage, result_path, output)
+                except Exception as exc:
+                    raise RuntimeError(f"幻影坦克 APNG 生成失败：{exc}") from exc
+                result_path = str(output)
+                chain = MessageChain().file_image(result_path)
+            else:
+                chain = self._result_chain(result_path, paths.get("duck"))
+            origin_send = self._deliver_image(notification_umo, chain, notification_umo)
+            if target := task_info.get("forward_target_umo"):
+                send_status, task_info["forward_status"] = await asyncio.gather(
+                    origin_send,
+                    self._deliver_image(target, MessageChain().file_image(result_path), notification_umo),
+                )
+            else:
+                send_status = await origin_send
             task_info["status"] = "completed"
             task_info["send_status"] = send_status
-            task_info["output_image_mode"] = self.output_image_mode
+            task_info["output_image_mode"] = "mirage" if task_info.get("mirage") else self.output_image_mode
             task_info["duck_url"] = duck_url
             task_info["decoded_path"] = paths["decoded"]
             await self.put_kv_data(
@@ -1246,7 +1490,7 @@ class DrawWithDuckPlugin(Star):
 
         return {"duck": str(duck_path), "decoded": decoded_path}
 
-    async def _send_result(self, umo: str, decoded_path: str, duck_path: str | None = None) -> str:
+    def _result_chain(self, decoded_path: str, duck_path: str | None = None) -> MessageChain:
         if self.output_image_mode == "duck":
             if not duck_path:
                 raise RuntimeError("duck image output requested, but duck image path is missing")
@@ -1259,28 +1503,39 @@ class DrawWithDuckPlugin(Star):
             chain = MessageChain().message("画好了，已从鸭子图中解码出原图。").file_image(decoded_path)
             if self.send_duck_image and duck_path:
                 chain = chain.message(f"\n鸭子图备份，可在 {DUCK_DECODER_URL} 解码：").file_image(duck_path)
+        return chain
+
+    async def _deliver_image(self, target: str, chain: MessageChain, origin: str) -> str:
+        label = "转发" if target != origin else "回图"
         try:
-            await self.context.send_message(umo, chain)
+            if await self.context.send_message(target, chain) is False:
+                raise RuntimeError("未找到会话对应的平台实例，请检查 UMO。")
             return "sent"
         except Exception as exc:
             if self._is_platform_send_timeout(exc):
-                logger.warning(
-                    "image send returned platform timeout, but the message may already be delivered; "
-                    f"treating task as completed: {exc}"
-                )
-                return "platform_timeout"
-            raise
+                status = "platform_timeout"
+                notice = f"{label}回执超时，图片可能仍在上传或已经送达，未重复发送。"
+            else:
+                status = "failed"
+                notice = f"图片已生成，{label}失败：{exc}"
+            logger.warning(f"image delivery target={target} status={status}: {exc}")
+        try:
+            await self.context.send_message(origin, MessageChain().message(notice))
+        except Exception as exc:
+            logger.warning(f"failed to report image delivery status: {exc}")
+        return status
 
     def _is_platform_send_timeout(self, exc: Exception) -> bool:
         text = str(exc)
-        return "retcode=1200" in text or "Timeout: NTEvent" in text
+        return ("WebSocket API call timeout" in text or "retcode=1200" in text
+                or "Timeout: NTEvent" in text)
 
     def _data_dir(self) -> Path:
         return Path(get_astrbot_data_path()) / "plugin_data" / "draw_with_duck"
 
     def _clean_old_files(self):
         try:
-            for sub in ("duck", "decoded"):
+            for sub in ("duck", "decoded", "mirage"):
                 directory = self._data_dir() / sub
                 if not directory.exists():
                     continue

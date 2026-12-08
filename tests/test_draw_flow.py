@@ -4,11 +4,14 @@ import asyncio
 import importlib
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+from PIL import Image, ImageChops, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +80,8 @@ def _install_import_stubs():
     event_api.AstrMessageEvent = object
     event_api.MessageChain = _MessageChain
     event_api.filter = SimpleNamespace(command=_identity_decorator)
+    platform_api = types.ModuleType("astrbot.api.platform")
+    platform_api.MessageType = SimpleNamespace(GROUP_MESSAGE=SimpleNamespace(value="GroupMessage"))
 
     star_api = types.ModuleType("astrbot.api.star")
     star_api.Context = object
@@ -95,6 +100,7 @@ def _install_import_stubs():
             "astrbot": astrbot,
             "astrbot.api": api,
             "astrbot.api.event": event_api,
+            "astrbot.api.platform": platform_api,
             "astrbot.api.star": star_api,
             "astrbot.core": core,
             "astrbot.core.utils": utils,
@@ -138,6 +144,12 @@ class _PersistentStopEvent:
 
     def get_sender_id(self):
         return "user"
+
+    def is_private_chat(self):
+        return True
+
+    def get_platform_id(self):
+        return self.unified_msg_origin.split(":", 1)[0]
 
 
 class _Context:
@@ -621,7 +633,6 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin._download_and_decode = AsyncMock(
             return_value={"decoded": "decoded.png", "duck": "duck.png"}
         )
-        plugin._send_result = AsyncMock(return_value="sent")
         plugin._clean_old_files = MagicMock()
 
         await plugin._background_polling("task-ok", "direct:friend:user")
@@ -631,9 +642,8 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(persisted["send_status"], "sent")
         plugin._poll_outputs.assert_awaited_once()
         plugin._download_and_decode.assert_awaited_once()
-        plugin._send_result.assert_awaited_once_with(
-            "direct:friend:user", "decoded.png", "duck.png"
-        )
+        [(umo, chain)] = plugin.context.sent
+        self.assertEqual((umo, chain.chain[-1].file), ("direct:friend:user", "decoded.png"))
         plugin._clean_old_files.assert_called_once()
 
     async def test_done_callback_consumes_unknown_task_exception(self):
@@ -854,8 +864,463 @@ class DrawFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(key, schema)
         self.assertEqual(schema["custom_resolution_enabled"]["default"], True)
         self.assertEqual(default_plugin.custom_resolution_enabled, True)
-        self.assertIn("version: v1.3.1", metadata)
-        self.assertIn('    "v1.3.1",', source)
+        self.assertIn("version: v1.4.0", metadata)
+        self.assertIn('    "v1.4.0",', source)
+
+
+class MirageForwardTests(unittest.IsolatedAsyncioTestCase):
+    source = "platform:friend:user"
+    target = "platform:GroupMessage:638361326"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plugin, self.context = _make_plugin(
+            moss_api_key="key", moss_workflow_id="wf", output_image_mode="duck",
+            send_duck_image=True, forward_source_umo=self.source,
+        )
+        self.plugin._data_dir = lambda: self.root
+        self.plugin._submit_task = AsyncMock(return_value={"taskId": "sample"})
+        self.plugin._poll_outputs = AsyncMock(return_value={"url": "https://example.org/duck"})
+        self.decoded = str(self.root / "sample.png")
+        Image.new("RGB", (80, 60), "teal").save(self.decoded)
+        self.plugin._download_and_decode = AsyncMock(return_value={"decoded": self.decoded, "duck": "duck.png"})
+
+    async def run_draw(self, command):
+        results = [r.text async for r in self.plugin.draw(_PersistentStopEvent(command))]
+        self.assertIn("任务已提交", results[-1])
+        await asyncio.gather(*list(self.plugin._tasks))
+        return json.loads(self.plugin._kv["duck_task_sample"])
+
+    async def test_four_delivery_modes_and_reversed_switches(self):
+        layout = json.dumps({"summary": {}, "items": [{"text": "幻影坦克 转发"}],
+                             "bbox_coord_space": "abs_centralized", "bbox_format": "yxyx"},
+                            ensure_ascii=False, indent=2)
+        for flags in ("", "幻影坦克", "转发到638361326", "幻影坦克 转发到638361326", "转发到638361326 幻影坦克"):
+            with self.subTest(flags=flags):
+                self.context.sent.clear()
+                info = await self.run_draw(f"/drawduck {flags} moss 1024x1024 {layout}")
+                self.assertEqual(self.plugin._submit_task.await_args.args[0], layout)
+                self.assertEqual(info["status"], "completed")
+                mirage, forward = "幻影坦克" in flags, "转发" in flags
+                self.assertEqual(info["mirage"], mirage)
+                self.assertEqual(info["forward_target_umo"], self.target if forward else "")
+                path = str(self.root / "mirage" / "sample.png") if mirage else self.decoded
+                self.assertEqual([u for u, _ in self.context.sent],
+                                 [self.source, self.target] if forward else [self.source])
+                original = self.context.sent[0][1]
+                if mirage:
+                    self.assertEqual([part.file for part in original.chain], [path])
+                    self.assertTrue(Path(path).is_file())
+                else:
+                    self.assertIn("鸭子图", original.plain_text)
+                    self.assertEqual(original.chain[-1].file, "duck.png")
+                if forward:
+                    self.assertEqual([part.file for part in self.context.sent[1][1].chain], [path])
+                    self.assertEqual(info["forward_status"], "sent")
+
+    async def test_pending_tasks_keep_their_flags_and_original_target(self):
+        p = self.plugin
+        p._submit_task.side_effect = [{"taskId": "first"}, {"taskId": "second"}]
+        p._enhance_prompt = AsyncMock(return_value=("river", plugin_module.PROMPT_ENHANCEMENT_SUCCESS))
+        gate = asyncio.Event()
+
+        async def poll(*args):
+            await gate.wait()
+            return {"url": "https://example.org/duck"}
+
+        p._poll_outputs = poll
+        for command in ("/画图 转发到638361326 river", "/画图 转发到123456 anima 画一辆 幻影坦克 转发到987654 海报"):
+            results = [r.text async for r in p.draw(_PersistentStopEvent(command))]
+            self.assertIn("任务已提交", results[-1])
+        p._enhance_prompt.assert_awaited_with(unittest.mock.ANY, "画一辆 幻影坦克 转发到987654 海报")
+        gate.set()
+        await asyncio.gather(*list(p._tasks))
+        second_target = "platform:GroupMessage:123456"
+        self.assertCountEqual([u for u, _ in self.context.sent], [self.source, self.source, self.target, second_target])
+        for key, expected in (("first", self.target), ("second", second_target)):
+            info = json.loads(p._kv[f"duck_task_{key}"])
+            self.assertEqual((info["mirage"], info["forward_target_umo"]), (False, expected))
+
+    async def test_forward_rejected_before_generation(self):
+        for private, source, flag, reason in (
+            (False, self.source, "转发到638361326", "私聊"),
+            (True, "platform:friend:other", "转发到638361326", "无权"),
+            (True, "", "转发到638361326", "配置"),
+            (True, self.source, "转发", "群号"),
+            (True, self.source, "转发到", "群号"),
+            (True, self.source, "转发到12abc", "群号"),
+            (True, self.source, "转发到123 转发到456", "一个目标群"),
+        ):
+            with self.subTest(reason=reason, flag=flag):
+                self.plugin.forward_source_umo = source
+                event = _PersistentStopEvent(f"/画图 {flag} blue sky")
+                event.is_private_chat = lambda: private
+                results = [r.text async for r in self.plugin.draw(event)]
+                self.assertEqual(len(results), 1)
+                self.assertIn(reason, results[0])
+                self.plugin._submit_task.assert_not_awaited()
+                self.assertFalse(self.context.sent)
+
+    async def test_encoding_failure_never_sends_uncovered_image(self):
+        Path(self.decoded).unlink()
+        info = await self.run_draw("/画图 幻影坦克 转发到638361326 blue sky")
+        self.assertEqual(info["status"], "failed")
+        self.assertEqual(len(self.context.sent), 1)
+        umo, msg = self.context.sent[0]
+        self.assertEqual(umo, self.source)
+        self.assertIn("APNG 生成失败", msg.plain_text)
+        self.assertFalse(any(hasattr(part, "file") for part in msg.chain))
+
+    async def test_failed_or_uncertain_forward_keeps_original_and_is_not_retried(self):
+        for failure, expected in ((False, "failed"), (RuntimeError("retcode=1200"), "platform_timeout")):
+            with self.subTest(status=expected):
+                send = self.context.send_message = AsyncMock(side_effect=[True, failure, True])
+                info = await self.run_draw("/画图 转发到638361326 blue sky")
+                self.assertEqual(info["status"], "completed")
+                self.assertEqual(info["send_status"], "sent")
+                self.assertEqual(info["forward_status"], expected)
+                self.assertEqual([call.args[0] for call in send.await_args_list],
+                                 [self.source, self.target, self.source])
+                self.assertIn("转发", send.await_args_list[-1].args[1].plain_text)
+
+    async def test_group_upload_starts_while_private_receipt_is_pending(self):
+        for error, expected in ((RuntimeError("WebSocket API call timeout"), "platform_timeout"),
+                                (RuntimeError("connection closed"), "failed")):
+            with self.subTest(expected=expected):
+                group_started = asyncio.Event()
+                calls = []
+
+                async def send(umo, chain):
+                    calls.append((umo, chain))
+                    if umo == self.target:
+                        group_started.set()
+                    elif any(hasattr(part, "file") for part in chain.chain):
+                        await asyncio.wait_for(group_started.wait(), 1)
+                        raise error
+                    return True
+
+                self.context.send_message = send
+                info = await self.run_draw("/画图 幻影坦克 转发到638361326 blue sky")
+                self.assertEqual(info["status"], "completed")
+                self.assertEqual(info["send_status"], expected)
+                self.assertEqual(info["forward_status"], "sent")
+                self.assertEqual([u for u, c in calls if any(hasattr(p, "file") for p in c.chain)],
+                                 [self.source, self.target])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[-1][0], self.source)
+                self.assertNotIn("解码失败", calls[-1][1].plain_text)
+                if expected == "platform_timeout":
+                    self.assertIn("可能仍在上传", calls[-1][1].plain_text)
+
+    def test_poster_and_playback_frame_at_different_aspect_ratios(self):
+        for size in ((256, 256), (480, 160), (160, 480)):
+            with self.subTest(size=size):
+                original = Image.new("RGBA", size, (20, 60, 80, 180))
+                ImageDraw.Draw(original).line((0, 0, *size), fill="red", width=5)
+                original.save(self.decoded)
+                output = self.root / "mirage" / "sample.png"
+                plugin_module.save_mirage(self.decoded, output)
+                with Image.open(output) as animation:
+                    self.assertFalse(animation.info.get("default_image", False))
+                    self.assertEqual(animation.info["loop"], 1)
+                    self.assertEqual(animation.n_frames, 2)
+                    self.assertEqual(animation.size, size)
+                    poster = animation.convert("L")
+                    self.assertEqual(poster.getextrema(), (0, 255))
+                    left, top, right, bottom = ImageChops.invert(poster).getbbox()
+                    self.assertGreater(min(left, top, size[0]-right, size[1]-bottom), 0)
+                    self.assertAlmostEqual(left + right, size[0], delta=4)
+                    self.assertAlmostEqual(top + bottom, size[1], delta=4)
+                    animation.seek(1)
+                    self.assertEqual(animation.convert("RGBA").tobytes(), original.tobytes())
+
+
+class ModelRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_moss_layout_preserves_chinese_text_and_boxes_in_runninghub_payload(self):
+        prompt = json.dumps(
+            {
+                "summary": {"canvas": "multi_panel", "caption": "A four-panel comic"},
+                "items": [
+                    {
+                        "label": "text",
+                        "caption": "Speech bubble",
+                        "text": "这是中国护照。\n  请看！",
+                        "bbox": [-240, -128, -160, 112],
+                    }
+                ],
+                "bbox_coord_space": "abs_centralized",
+                "bbox_format": "yxyx",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        for enhance_prompt in (False, True):
+            with self.subTest(enhance_prompt=enhance_prompt):
+                plugin, _ = _make_plugin(
+                    enhance_prompt=enhance_prompt,
+                    moss_api_key="moss-key",
+                    moss_workflow_id="moss-workflow",
+                    moss_prompt_template="plugin prefix, {prompt}",
+                )
+                plugin._enhance_prompt = AsyncMock()
+                plugin._background_polling = AsyncMock()
+                response = SimpleNamespace(
+                    status=200, text=AsyncMock(return_value='{"taskId":"layout"}')
+                )
+                request = MagicMock()
+                request.__aenter__ = AsyncMock(return_value=response)
+                request.__aexit__ = AsyncMock(return_value=False)
+                plugin.session = SimpleNamespace(post=MagicMock(return_value=request))
+
+                event = _PersistentStopEvent(f"/画图 moss 9:16 {prompt}")
+                results = [result.text async for result in plugin.draw(event)]
+
+                self.assertIn("任务已提交：layout", results[-1])
+                plugin._enhance_prompt.assert_not_awaited()
+                fields = plugin.session.post.call_args.kwargs["json"]["nodeInfoList"]
+                self.assertEqual(
+                    fields,
+                    [
+                        {"nodeId": "1360", "fieldName": "prompt", "fieldValue": prompt},
+                        {"nodeId": "7", "fieldName": "width", "fieldValue": 1088},
+                        {"nodeId": "7", "fieldName": "height", "fieldValue": 1936},
+                    ],
+                )
+                await asyncio.gather(*list(plugin._tasks))
+
+    async def test_model_commands_submit_and_poll_with_matching_credentials(self):
+        plugin, _ = _make_plugin(
+            enhance_prompt=False,
+            moss_api_key="moss-key",
+            moss_workflow_id="moss-workflow",
+            moss_api_base="https://moss.example",
+            moss_query_api_base="https://moss-query.example",
+            artist_mode="fixed",
+            artist_id="@tare",
+        )
+        plugin._submit_task = AsyncMock(
+            side_effect=[{"taskId": "moss-task"}, {"taskId": "anima-task"}]
+        )
+        plugin._background_polling = AsyncMock()
+        # Interleave commands on the same instance; selection must stay local to each task.
+        moss = plugin.draw(_PersistentStopEvent("/画图 MoSs 9:16 misty river"))
+        anima = plugin.draw(_PersistentStopEvent("/画图 anima blue hair"))
+        await anext(moss)
+        await anext(anima)
+        await anext(moss)
+        await anext(anima)
+        for generator in (moss, anima):
+            with self.assertRaises(StopAsyncIteration):
+                await anext(generator)
+        await asyncio.gather(*list(plugin._tasks))
+        calls = plugin._submit_task.await_args_list
+        self.assertEqual(calls[0].args[0], "misty river")
+        self.assertEqual(calls[0].args[2], (1088, 1936))
+        self.assertIn("anime screenshot", calls[1].args[0])
+        self.assertTrue(calls[1].args[0].startswith("@tare, "))
+        for task_id, model, key, workflow in (
+            ("moss-task", "moss", "moss-key", "moss-workflow"),
+            ("anima-task", "anima", "runninghub-key", "workflow-id"),
+        ):
+            info = json.loads(plugin._kv[f"duck_task_{task_id}"])
+            self.assertEqual(info["model"], model)
+            route = plugin._route_from_task_info(info)
+            self.assertEqual(route["api_key"], key)
+            self.assertEqual(route["workflow_id"], workflow)
+            self.assertNotIn(key, plugin._kv[f"duck_task_{task_id}"])
+        route = calls[0].args[1]
+        self.assertEqual(route["api_base"], "https://moss.example")
+        self.assertEqual(route["query_api_base"], "https://moss-query.example")
+
+    async def test_moss_submits_to_its_endpoint_with_its_key_and_instance(self):
+        plugin, _ = _make_plugin(
+            moss_api_key="moss-key",
+            moss_workflow_id="moss-workflow",
+            moss_api_base="https://moss.example",
+            negative_prompt="ANIMA negative override",
+            duck_password="duck-secret",
+        )
+        response = SimpleNamespace(
+            status=200, text=AsyncMock(return_value='{"taskId":"ok"}')
+        )
+        request = MagicMock()
+        request.__aenter__ = AsyncMock(return_value=response)
+        request.__aexit__ = AsyncMock(return_value=False)
+        plugin.session = SimpleNamespace(post=MagicMock(return_value=request))
+        route = plugin._select_runninghub_route("river", "moss")
+        await plugin._submit_task("river", route, (1408, 1120))
+        args, kwargs = plugin.session.post.call_args
+        self.assertEqual(
+            args[0], "https://moss.example/openapi/v2/run/workflow/moss-workflow"
+        )
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer moss-key")
+        self.assertEqual(kwargs["json"]["instanceType"], "plus")
+        self.assertEqual(
+            kwargs["json"]["nodeInfoList"],
+            [
+                {"nodeId": "1360", "fieldName": "prompt", "fieldValue": "river"},
+                {"nodeId": "7", "fieldName": "width", "fieldValue": 1408},
+                {"nodeId": "7", "fieldName": "height", "fieldValue": 1120},
+                {"nodeId": "1539", "fieldName": "password", "fieldValue": "duck-secret"},
+            ],
+        )
+
+    async def test_missing_moss_settings_or_invalid_sizes_never_submit(self):
+        cases = (
+            ({}, "/画图 moss river", "moss_api_key"),
+            ({"moss_api_key": "key"}, "/画图 moss river", "moss_workflow_id"),
+            ({}, "/画图 moss 1409x1120 river", "16 的倍数"),
+            ({}, "/画图 moss 1408x1121 river", "16 的倍数"),
+            ({}, "/画图 moss 5:4 river", "不支持比例"),
+            ({"custom_resolution_enabled": False}, "/画图 moss 1:1 river", "已关闭自定义分辨率"),
+        )
+        for config, message, error in cases:
+            with self.subTest(message=message, config=config):
+                plugin, _ = _make_plugin(**config)
+                plugin._enhance_prompt = AsyncMock()
+                plugin._submit_task = AsyncMock()
+                results = [
+                    r.text async for r in plugin.draw(_PersistentStopEvent(message))
+                ]
+                self.assertEqual(len(results), 1)
+                self.assertIn(error, results[0])
+                plugin._enhance_prompt.assert_not_awaited()
+                plugin._submit_task.assert_not_awaited()
+
+    def test_moss_accepts_exact_sizes_and_presets_and_keeps_workflow_defaults(self):
+        plugin, _ = _make_plugin(negative_prompt="ANIMA negative override")
+        for value, size in (
+            ("1408x1120", (1408, 1120)),
+            ("1408×1120", (1408, 1120)),
+            ("1408 1120", (1408, 1120)),
+            ("-s 1408x1120", (1408, 1120)),
+            ("16:9", (1936, 1088)),
+            ("--size 21:9", (2208, 944)),
+            *plugin_module.MOSS_RESOLUTION_PRESETS.items(),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    plugin._parse_resolution(f"{value} river", "moss"),
+                    (size, "river", ""),
+                )
+        self.assertEqual(plugin._parse_resolution("river", "moss"), (None, "river", ""))
+        self.assertEqual(
+            plugin._build_node_info_list("river", model="moss"),
+            [{"nodeId": "1360", "fieldName": "prompt", "fieldValue": "river"}],
+        )
+
+    def test_moss_config_is_independent_of_anima_and_templates_are_separate(self):
+        plugin, _ = _make_plugin(
+            runninghub_api_key="",
+            workflow_id="",
+            prompt_template="invalid",
+            moss_api_key="moss-key",
+            moss_workflow_id="moss-workflow",
+        )
+        self.assertEqual(plugin._check_config("moss"), "")
+        self.assertIn("runninghub_api_key", plugin._check_config("anima"))
+        self.assertEqual(plugin._build_final_prompt("river", "moss"), "river")
+        plugin.moss_prompt_template = "{broken}"
+        self.assertIn("moss_prompt_template", plugin._check_config("moss"))
+
+    def test_moss_r18_never_switches_to_anima_workflow(self):
+        plugin, _ = _make_plugin(
+            r18_review_enabled=True,
+            r18_api_key="anima-r18-key",
+            moss_api_key="moss-key",
+            moss_workflow_id="moss-workflow",
+        )
+        with self.assertRaisesRegex(RuntimeError, "moss_r18_api_key"):
+            plugin._select_runninghub_route("explicit", "moss")
+        plugin.moss_r18_api_key = "moss-r18-key"
+        with self.assertRaisesRegex(RuntimeError, "moss_r18_workflow_id"):
+            plugin._select_runninghub_route("explicit", "moss")
+        plugin.moss_r18_workflow_id = "moss-r18-workflow"
+        route = plugin._select_runninghub_route("explicit", "moss")
+        self.assertEqual(route["api_key"], "moss-r18-key")
+        self.assertEqual(route["workflow_id"], "moss-r18-workflow")
+        # Polling must retain the submitted route even if review is later disabled.
+        plugin.r18_review_enabled = False
+        saved = {"model": "moss", "route_mode": "r18", "workflow_id": "submitted-id"}
+        self.assertEqual(
+            plugin._route_from_task_info(saved)["workflow_id"], "submitted-id"
+        )
+        self.assertEqual(plugin._route_from_task_info(saved)["api_key"], "moss-r18-key")
+
+    def test_default_and_explicit_model_prefixes_preserve_prompt_words(self):
+        plugin, _ = _make_plugin()
+        for arg, expected in (
+            ("river covered in moss", ("anima", "river covered in moss")),
+            ("anima river", ("anima", "river")),
+            ("MOSS -s 1536x1024 river", ("moss", "-s 1536x1024 river")),
+            ("moss", ("moss", "")),
+        ):
+            self.assertEqual(plugin._parse_model(arg), expected)
+        self.assertEqual(plugin._route_from_task_info({})["api_key"], "runninghub-key")
+
+    def test_moss_custom_size_workflow_exposes_active_latent_and_duck_output(self):
+        ui = json.loads(
+            (ROOT / "workflows/moss_duck_custom_size.json").read_text(encoding="utf-8")
+        )
+        nodes = {node["id"]: node for node in ui["nodes"]}
+        links = {link[0]: link for link in ui["links"]}
+        self.assertNotIn(8, nodes)
+        for lid, origin, os, target, ts, _ in links.values():
+            self.assertIn(lid, nodes[origin]["outputs"][os]["links"])
+            self.assertEqual(nodes[target]["inputs"][ts]["link"], lid)
+
+        latent = nodes[7]
+        self.assertEqual(latent["type"], "EmptyFlux2LatentImage")
+        defaults = latent["widgets_values_named"]
+        self.assertEqual(
+            (defaults["width"], defaults["height"]),
+            plugin_module.MOSS_RESOLUTION_PRESETS["16:9"],
+        )
+        for node_id, field, source in (
+            (19, "latent_image", 7),
+            (22, "samples", 19),
+            (1539, "images", 22),
+            (1531, "images", 1539),
+        ):
+            self.assertEqual(nodes[node_id]["mode"], 0)
+            link = next(p["link"] for p in nodes[node_id]["inputs"] if p["name"] == field)
+            self.assertEqual(links[link][1], source)
+
+        plugin, _ = _make_plugin(duck_password="duck-secret")
+        for override in plugin._build_node_info_list("river", (1408, 1120), "moss"):
+            node = nodes[int(override["nodeId"])]
+            port = next(p for p in node["inputs"] if p["name"] == override["fieldName"])
+            self.assertIsNone(port.get("link"))
+
+    def test_moss_workflow_ui_and_api_have_consistent_links_and_duck_output(self):
+        ui = json.loads(
+            (ROOT / "workflows/moss_sft_bf16_duck.json").read_text(encoding="utf-8")
+        )
+        api = json.loads(
+            (ROOT / "workflows/moss_sft_bf16_duck_api.json").read_text(encoding="utf-8")
+        )
+        nodes = {n["id"]: n for n in ui["nodes"]}
+        self.assertEqual(len(nodes), len(ui["nodes"]))
+        for lid, origin, os, target, ts, _ in ui["links"]:
+            self.assertIn(lid, nodes[origin]["outputs"][os]["links"])
+            self.assertEqual(nodes[target]["inputs"][ts]["link"], lid)
+            field = nodes[target]["inputs"][ts]["name"]
+            self.assertEqual(api[str(target)]["inputs"][field], [str(origin), os])
+        self.assertIsNone(
+            next(p for p in nodes[11]["inputs"] if p["name"] == "text")["link"]
+        )
+        self.assertEqual(api["11"]["class_type"], "CLIPTextEncode")
+        self.assertEqual(api["12"]["class_type"], "CLIPTextEncode")
+        self.assertEqual(api["40"]["inputs"]["width"], ["97", 0])
+        self.assertEqual(api["40"]["inputs"]["height"], ["98", 0])
+        self.assertEqual(api["86"]["inputs"]["images"], ["100", 0])
+        self.assertEqual(api["100"]["class_type"], "DuckHideNode")
+        self.assertEqual(api["100"]["inputs"]["images"], ["31", 0])
+        self.assertEqual(api["20"]["inputs"]["steps"], 50)
+        self.assertEqual(api["41"]["inputs"]["shift"], 5)
+        self.assertNotIn("TextGenerate", {n["class_type"] for n in api.values()})
 
 
 if __name__ == "__main__":
